@@ -27,18 +27,6 @@ A cloud-native pipeline that:
 
 ---
 
-## Group Members
-
-| # | Name | Role |
-|---|------|------|
-| 1 | Gopichandu Pallapu | Introduction & Problem Statement |
-| 2 | Rishi Varma Budime | Architecture & AWS Services |
-| 3 | Manikanta Amareswarapu | Data Pipeline & ETL |
-| 4 | Emmanuel Nischay Gapti | Dashboard & Athena Analytics |
-| 5 | Trinath Gurrapusala | ML Model, Results & Conclusion |
-
----
-
 ## Architecture
 
 ```
