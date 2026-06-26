@@ -1,0 +1,266 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Smart Healthcare Data Pipeline – CloudFormation Stack
+  Provisions the S3 Data Lake (Bronze / Silver / Gold), IAM roles,
+  Glue Database, Crawler, Kinesis Firehose delivery stream, CloudWatch
+  alarms, and the two Lambda functions.
+  Deploy in us-east-1 (Free Tier eligible).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: healthcare-pipeline
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  GlueScriptsBucket:
+    Type: String
+    Description: Existing S3 bucket where Glue scripts are stored.
+    Default: "placeholder-will-use-datalake-bucket"
+
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+
+  # ── S3 Data Lake Bucket (single bucket, three prefixes) ───────────────────
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-datalake-${Environment}-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-bronze-after-90-days
+            Prefix: bronze/
+            Status: Enabled
+            ExpirationInDays: 90
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ── IAM Role for Glue ─────────────────────────────────────────────────────
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-glue-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: glue.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3DataLakeAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+                  - !Sub "arn:aws:s3:::${GlueScriptsBucket}/*"
+
+  # ── IAM Role for Lambda ───────────────────────────────────────────────────
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LambdaDataPipelineAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+              - Effect: Allow
+                Action: [firehose:PutRecord, firehose:PutRecordBatch]
+                Resource: !GetAtt DeliveryStream.Arn
+              - Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun]
+                Resource: "*"
+
+  # ── IAM Role for Kinesis Firehose ─────────────────────────────────────────
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-firehose-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: firehose.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: FirehoseS3Access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:AbortMultipartUpload, s3:GetBucketLocation, s3:GetObject,
+                         s3:ListBucket, s3:ListBucketMultipartUploads, s3:PutObject]
+                Resource:
+                  - !GetAtt DataLakeBucket.Arn
+                  - !Sub "${DataLakeBucket.Arn}/*"
+
+  # ── Kinesis Data Firehose ─────────────────────────────────────────────────
+  DeliveryStream:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    Properties:
+      DeliveryStreamName: !Sub "${ProjectName}-delivery-stream-${Environment}"
+      DeliveryStreamType: DirectPut
+      S3DestinationConfiguration:
+        BucketARN: !GetAtt DataLakeBucket.Arn
+        Prefix: "bronze/iot_vitals/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+        ErrorOutputPrefix: "bronze/errors/!{firehose:error-output-type}/"
+        RoleARN: !GetAtt FirehoseRole.Arn
+        BufferingHints:
+          IntervalInSeconds: 300
+          SizeInMBs: 5
+        CompressionFormat: GZIP
+
+  # ── Glue Database ─────────────────────────────────────────────────────────
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub "${ProjectName}_db"
+        Description: Healthcare Data Lake catalog
+
+  # ── Glue Crawler (Silver zone) ────────────────────────────────────────────
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${ProjectName}-silver-crawler-${Environment}"
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${DataLakeBucket}/silver/"
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Schedule:
+        ScheduleExpression: "cron(0 6 * * ? *)"   # 06:00 UTC daily
+
+  # ── Glue Crawler (Gold zone) ──────────────────────────────────────────────
+  GlueCrawlerGold:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub "${ProjectName}-gold-crawler-${Environment}"
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub "s3://${DataLakeBucket}/gold/"
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Schedule:
+        ScheduleExpression: "cron(30 6 * * ? *)"  # 06:30 UTC daily
+
+  # ── Lambda – Data Ingestion ───────────────────────────────────────────────
+  IngestionLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-data-ingestion-${Environment}"
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          FIREHOSE_STREAM_NAME: !Ref DeliveryStream
+          SOURCE_BUCKET: !Ref DataLakeBucket
+      Code:
+        # Upload the zip from lambda/data_ingestion/ before deploying
+        S3Bucket: !Ref GlueScriptsBucket
+        S3Key: lambda/data_ingestion.zip
+
+  # ── Lambda – Glue Trigger ─────────────────────────────────────────────────
+  GlueTriggerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-glue-trigger-${Environment}"
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 600
+      MemorySize: 128
+      Environment:
+        Variables:
+          GLUE_JOB_BRONZE_SILVER: !Sub "${ProjectName}-bronze-to-silver-${Environment}"
+          GLUE_JOB_SILVER_GOLD:   !Sub "${ProjectName}-silver-to-gold-${Environment}"
+      Code:
+        S3Bucket: !Ref GlueScriptsBucket
+        S3Key: lambda/trigger_glue.zip
+
+  # ── CloudWatch Rule – Daily ETL trigger ───────────────────────────────────
+  DailyETLRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ProjectName}-daily-etl-${Environment}"
+      Description: Triggers Glue ETL pipeline every day at 07:00 UTC
+      ScheduleExpression: "cron(0 7 * * ? *)"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt GlueTriggerLambda.Arn
+          Id: GlueTriggerTarget
+
+  LambdaPermissionForEvents:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GlueTriggerLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyETLRule.Arn
+
+  # ── CloudWatch Alarm – Lambda errors ─────────────────────────────────────
+  IngestionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-ingestion-errors-${Environment}"
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IngestionLambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+# ─────────────────────────────────────────────────────────────────────────────
+Outputs:
+  DataLakeBucketName:
+    Value: !Ref DataLakeBucket
+    Export: {Name: !Sub "${ProjectName}-datalake-bucket"}
+  FirehoseStreamName:
+    Value: !Ref DeliveryStream
+    Export: {Name: !Sub "${ProjectName}-firehose-stream"}
+  GlueDatabaseName:
+    Value: !Ref GlueDatabase
+    Export: {Name: !Sub "${ProjectName}-glue-db"}
